@@ -21,12 +21,22 @@ export class AssetLibrary {
     return trace.measure('wasm-resource', async () => {
       const response = await responseFor(this.fetcher, artifact);
       const bytes = await response.arrayBuffer();
-      if (bytes.byteLength !== artifact.bytes) {
-        throw new Error('Wasm size disagrees with catalog for ' + kernel.id);
-      }
-      this.bytesRead += bytes.byteLength;
+      this.verifyBinary(kernel, bytes.byteLength);
       return bytes;
     }, artifact.url);
+  }
+
+  async binaryResponse(kernel, trace) {
+    const artifact = kernel.native;
+    if (!artifact) throw new Error('No native artifact for ' + kernel.id);
+    return trace.measure('wasm-resource', () => responseFor(this.fetcher, artifact), artifact.url);
+  }
+
+  verifyBinary(kernel, actual) {
+    if (actual !== kernel.native.bytes) {
+      throw new Error('Wasm size disagrees with catalog for ' + kernel.id);
+    }
+    this.bytesRead += actual;
   }
 
   calibration(kernel, trace) {

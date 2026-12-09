@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { setTimeout as pause } from 'node:timers/promises';
 import { after, before, test } from 'node:test';
 import { serve } from '../scripts/serve.mjs';
 import { inspectBrowser } from '../catalog/capabilities.js';
@@ -102,6 +103,102 @@ test('concurrent same-kernel acquisitions share the binding and leave the compil
   assert.ok(run.trace.phases.some(phase => phase.stage === 'await-binding'));
   assert.equal(bench.inspect('dot').nativeAttempts, 1);
   assert.deepEqual(bench.status().lane.active, []);
+});
+
+test('streaming compile begins while the body is still arriving and readiness waits for verification', async () => {
+  const asset = await browserLike('/assets/dot.wasm');
+  const wasmBytes = new Uint8Array(await asset.arrayBuffer());
+  const third = Math.floor(wasmBytes.length / 3);
+  const chunks = [wasmBytes.subarray(0, third), wasmBytes.subarray(third, third * 2), wasmBytes.subarray(third * 2)];
+  let permits = 1;
+  let delivered = 0;
+  let streamingBeganAt = null;
+  const wasm = Object.create(WebAssembly);
+  wasm.compileStreaming = source => {
+    streamingBeganAt = delivered;
+    return WebAssembly.compileStreaming(source);
+  };
+  let wasmFetches = 0;
+  const bench = await workbench({
+    wasm,
+    fetcher: path => {
+      if (!path.endsWith('/dot.wasm')) return browserLike(path);
+      wasmFetches++;
+      return Promise.resolve(new Response(new ReadableStream({
+        async pull(controller) {
+          while (delivered >= permits) await pause(5);
+          controller.enqueue(chunks[delivered++]);
+          if (delivered === chunks.length) controller.close();
+        }
+      }), { headers: { 'content-type': 'application/wasm' } }));
+    }
+  });
+  const pending = bench.prepare('dot');
+  while (streamingBeganAt === null) await pause(5);
+  assert.ok(streamingBeganAt < chunks.length, 'compile started before the body was complete');
+  assert.equal(bench.inspect('dot').native, 'loading');
+  permits = chunks.length;
+  await pending;
+  assert.equal(bench.inspect('dot').native, 'ready');
+  assert.equal(wasmFetches, 1);
+  const run = await bench.execute({ ...input, mode: 'immediate' });
+  assert.equal(run.route, 'native');
+  assert.equal(run.wasReady, true);
+});
+
+test('a non-streamable response format still prepares from the same download', async () => {
+  let wasmFetches = 0;
+  let streamingCalls = 0;
+  let compileCalls = 0;
+  const wasm = Object.create(WebAssembly);
+  wasm.compileStreaming = source => { streamingCalls++; return WebAssembly.compileStreaming(source); };
+  wasm.compile = bytes => { compileCalls++; return WebAssembly.compile(bytes); };
+  const bench = await workbench({
+    wasm,
+    fetcher: async path => {
+      if (!path.endsWith('.wasm')) return browserLike(path);
+      wasmFetches++;
+      const real = await browserLike(path);
+      return new Response(await real.arrayBuffer(), {
+        headers: { 'content-type': 'application/octet-stream' }
+      });
+    }
+  });
+  await bench.prepare('dot');
+  assert.equal(bench.inspect('dot').native, 'ready');
+  assert.equal(wasmFetches, 1);
+  assert.equal(streamingCalls, 0);
+  assert.equal(compileCalls, 1);
+  const run = await bench.execute({ ...input, mode: 'native' });
+  assert.equal(run.route, 'native');
+  assert.equal(run.wasReady, true);
+});
+
+test('a compiled module whose byte length disagrees with the catalog never becomes resident', async () => {
+  const real = await browserLike('/assets/dot.wasm');
+  const original = await real.arrayBuffer();
+  const pad = Uint8Array.of(0x00, 0x05, 0x01, 0x78, 0, 0, 0);
+  const padded = new Uint8Array(original.byteLength + pad.length);
+  padded.set(new Uint8Array(original), 0);
+  padded.set(pad, original.byteLength);
+  assert.ok(WebAssembly.validate(padded));
+  let streamingCalls = 0;
+  const wasm = Object.create(WebAssembly);
+  wasm.compileStreaming = source => { streamingCalls++; return WebAssembly.compileStreaming(source); };
+  const bench = await workbench({
+    wasm,
+    fetcher: path => path.endsWith('/dot.wasm')
+      ? Promise.resolve(new Response(padded, { headers: { 'content-type': 'application/wasm' } }))
+      : browserLike(path)
+  });
+  await assert.rejects(bench.prepare('dot'), /disagrees/);
+  assert.equal(streamingCalls, 1);
+  assert.equal(bench.inspect('dot').native, 'failed');
+  await assert.rejects(bench.execute({ ...input, mode: 'native' }), /disagrees/);
+  const state = bench.inspect('dot');
+  assert.equal(state.nativeAttempts, 2);
+  assert.equal(state.nativeCalls, 0);
+  assert.equal(bench.history.list({ outcome: 'ok' }).length, 0);
 });
 
 test('a compatibility-only session chooses the local alternate path even for a large window', async () => {
